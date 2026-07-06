@@ -74,7 +74,6 @@ def all_close(goal, actual, tolerance):
         return all_close(_to_list(goal), _to_list(actual), tolerance)
     return True
 
-
 def ask_speed(default: float = 50.0, max_recommended: float = 300.0) -> float:
     """Pregunta al usuario la velocidad cartesiana del EEF (mm/s)."""
     while True:
