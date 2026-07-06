@@ -1271,7 +1271,7 @@ def main(args=None):
         #     {"name": "red",    "R": -math.pi,           "P": -4.30,  "z0": 0.3648},
         # ]
         SPONGES = [
-            {"name": "green", "R": -math.pi, "P": 0.00, "z0": 0.3},
+            {"name": "green", "R": -math.pi, "P": 0.00, "z0": 0.35},
             {"name": "yellow", "R": -math.pi, "P": 0.00, "z0": 0.3},
             {"name": "orange", "R": -math.pi, "P": 0.00, "z0": 0.3},
             {"name": "blue", "R": -math.pi, "P": 0.00, "z0": 0.3},
