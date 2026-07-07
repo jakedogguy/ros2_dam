@@ -74,7 +74,6 @@ def all_close(goal, actual, tolerance):
         return all_close(_to_list(goal), _to_list(actual), tolerance)
     return True
 
-
 def ask_speed(default: float = 50.0, max_recommended: float = 300.0) -> float:
     """Pregunta al usuario la velocidad cartesiana del EEF (mm/s)."""
     while True:
@@ -1272,7 +1271,7 @@ def main(args=None):
         #     {"name": "red",    "R": -math.pi,           "P": -4.30,  "z0": 0.3648},
         # ]
         SPONGES = [
-            {"name": "green", "R": -math.pi, "P": 0.00, "z0": 0.3},
+            {"name": "green", "R": -math.pi, "P": 0.00, "z0": 0.32},
             {"name": "yellow", "R": -math.pi, "P": 0.00, "z0": 0.3},
             {"name": "orange", "R": -math.pi, "P": 0.00, "z0": 0.3},
             {"name": "blue", "R": -math.pi, "P": 0.00, "z0": 0.3},

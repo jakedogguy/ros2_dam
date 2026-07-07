@@ -48,7 +48,7 @@ mock_setup_iiwa7() {
     ros2 launch lbr_bringup move_group.launch.py \
     mode:=gazebo \
     rviz:=true \
-    model:=iiwa7 # [iiwa7, iiwa14, med7, med14]
+    model:=iiwa14 # [iiwa7, iiwa14, med7, med14]
 }
 
 mock_setup_iiwa7

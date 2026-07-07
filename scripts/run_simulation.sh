@@ -50,6 +50,6 @@ source $WS_PATH/install/setup.bash
 cd $WS_PATH
 ros2 launch lbr_bringup gazebo.launch.py \
     ctrl:=joint_trajectory_controller \
-    model:=iiwa7 # [iiwa7, iiwa14, med7, med14]
+    model:=iiwa14 # [iiwa7, iiwa14, med7, med14]
 print_success "Joint Trajectory Client [OK]"
 print_success "Run /.cleanup.sh for total cleanup"
