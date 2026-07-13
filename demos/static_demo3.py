@@ -1376,7 +1376,7 @@ def main(args=None):
                         continue
 
                     # Penetration dwell
-                    control.get_clock().sleep_for(rclpy.duration.Duration(seconds=1))
+                    control.get_clock().sleep_for(rclpy.duration.Duration(seconds=5))
 
                     # Retraction
                     target.position.x = x0
