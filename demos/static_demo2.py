@@ -50,7 +50,7 @@ class EEF:
 
 
 def all_close(goal, actual, tolerance):
-    """Compara dos poses o listas con tolerancia."""
+    """Compare two poses or lists with tolerance."""
     if isinstance(goal, list):
         for i in range(len(goal)):
             if abs(actual[i] - goal[i]) > tolerance:
@@ -75,7 +75,7 @@ def all_close(goal, actual, tolerance):
     return True
 
 def ask_speed(default: float = 50.0, max_recommended: float = 300.0) -> float:
-    """Pregunta al usuario la velocidad cartesiana del EEF (mm/s)."""
+    """Ask the user for the EEF Cartesian speed (mm/s)."""
     while True:
         raw = input(f"Cartesian EEF speed in mm/s [Enter = {default}]: ").strip()
         if raw == "":
@@ -118,7 +118,7 @@ class MoveGroupPythonIntefaceControl(Node):
     def __init__(self):
         super().__init__("move_group_control", namespace="/lbr")
 
-        # ── pymoveit2: wrapper fino sobre MoveIt2 ──
+        # ── pymoveit2: thin wrapper around MoveIt2 ──
         self._moveit2 = MoveIt2(
             node=self,
             joint_names=self.JOINT_NAMES,
@@ -127,17 +127,17 @@ class MoveGroupPythonIntefaceControl(Node):
             group_name=self.GROUP_NAME,
         )
 
-        # Publicador para RViz2
+        # Publisher for RViz2 to visualize planned trajectories
         self._display_traj_pub = self.create_publisher(
             DisplayTrajectory, "display_planned_path", 20
         )
 
-        # ── Esperar a que los servicios de MoveIt2 estén disponibles ──
+        # ── Wait for MoveIt2 services to become available ──
         self._wait_for_moveit_services()
 
         self.eef_link = self.EEF_LINK
 
-        # ── Caché de límites de velocidad articular (se llena bajo demanda) ──
+        # ── Joint velocity limits cache (filled on demand) ──
         self._vel_limit: dict | None = None
 
         # ── FT sensor ──
@@ -154,7 +154,7 @@ class MoveGroupPythonIntefaceControl(Node):
         self.get_logger().info("MoveGroupPythonIntefaceControl ready.")
 
     def _wait_for_moveit_services(self, timeout: float = 15.0):
-        """Espera a que compute_fk y compute_cartesian_path estén listos."""
+        """Wait until compute_fk and compute_cartesian_path are ready."""
         from moveit_msgs.srv import GetCartesianPath, GetPositionFK
 
         deadline = time.time() + timeout
@@ -237,7 +237,7 @@ class MoveGroupPythonIntefaceControl(Node):
         return filled
 
     def wait_for_joint_state(self, timeout_sec: float = 10.0) -> bool:
-        """Espera hasta que llegue al menos un mensaje de /joint_states."""
+        """Wait until at least one /joint_states message arrives."""
         start = self.get_clock().now()
         while self._moveit2.joint_state is None:
             rclpy.spin_once(self, timeout_sec=0.1)
@@ -247,7 +247,7 @@ class MoveGroupPythonIntefaceControl(Node):
         return True
 
     def _get_current_eef_pose(self) -> Pose:
-        """Devuelve la pose actual del EEF via FK."""
+        """Return the current EEF pose via FK."""
         js = self._moveit2.joint_state
         if js is None:
             self.wait_for_joint_state(timeout_sec=2.0)
@@ -255,7 +255,7 @@ class MoveGroupPythonIntefaceControl(Node):
         if js is None:
             self.get_logger().error("No joint_state available.")
             return Pose()
-        # compute_fk espera JointState; si se omite usa el estado actual
+        # compute_fk expects a JointState; if omitted it uses the current state
         fk_result = self._moveit2.compute_fk(joint_state=js)
         if fk_result is None:
             self.get_logger().error("FK failed for current state.")
@@ -263,7 +263,7 @@ class MoveGroupPythonIntefaceControl(Node):
         return fk_result.pose
 
     def go_to_joint_state(self):
-        """Mueve a la configuración articular fija del benchmark."""
+        """Move to the fixed benchmark joint configuration."""
         joint_goal = [
             90.0 * math.pi / 180.0,
             0.0 * math.pi / 180.0,
@@ -278,7 +278,7 @@ class MoveGroupPythonIntefaceControl(Node):
         return True
 
     def go_to_pose(self, pose: Pose) -> bool:
-        """Planifica y ejecuta un movimiento cartesiano sin control de velocidad."""
+        """Plan and execute a Cartesian movement without speed control."""
         try:
             self._moveit2.move_to_pose(
                 position=[pose.position.x, pose.position.y, pose.position.z],
@@ -296,12 +296,12 @@ class MoveGroupPythonIntefaceControl(Node):
         return True
 
     def _plan_and_execute(self, trajectory, success: bool = True) -> bool:
-        """Publica el plan en RViz2 y lo ejecuta via pymoveit2.execute()."""
+        """Publish the plan in RViz2 and execute it via pymoveit2.execute()."""
         if trajectory is None:
             self.get_logger().error("Null trajectory — cannot execute.")
             return False
 
-        # Publicar en RViz2
+        # Publish to RViz2
         try:
             display_traj = DisplayTrajectory()
             display_traj.trajectory.append(trajectory)
@@ -313,9 +313,9 @@ class MoveGroupPythonIntefaceControl(Node):
         if not success:
             self.get_logger().warn("Speed calculation had warnings; executing anyway.")
 
-        # pymoveit2.execute() gestiona FollowJointTrajectory internamente
+        # pymoveit2.execute() handles FollowJointTrajectory internally
         try:
-            # execute() espera JointTrajectory, no RobotTrajectory
+            # execute() expects a JointTrajectory, not a RobotTrajectory
             jt = (
                 trajectory.joint_trajectory
                 if hasattr(trajectory, "joint_trajectory")
@@ -332,7 +332,7 @@ class MoveGroupPythonIntefaceControl(Node):
     def follow_trajectory_speed(
         self, waypoints, speeds, ang_speeds=None, accel=100.0
     ) -> bool:
-        """Ejecuta una trayectoria multi-segmento con control de velocidad."""
+        """Execute a multi-segment trajectory with speed control."""
         if ang_speeds is None:
             ang_speeds = []
         try:
@@ -354,7 +354,7 @@ class MoveGroupPythonIntefaceControl(Node):
     def go_to_pose_speed(
         self, pose: Pose, speed=10.0, ang_speed=None, accel=100.0
     ) -> bool:
-        """Movimiento cartesiano a una velocidad dada (mm/s)."""
+        """Cartesian movement at a given speed (mm/s)."""
         if ang_speed is None:
             ang_speed = []
         try:
@@ -611,7 +611,7 @@ class MoveGroupPythonIntefaceControl(Node):
                     )
                     continue
 
-                # ── aceleración al inicio del segmento ──
+                # ── acceleration at the start of the segment ──
                 if init_speed_change:
                     if final_speed_change:
                         if (
@@ -702,7 +702,7 @@ class MoveGroupPythonIntefaceControl(Node):
                         v_chg_i += 1
                         init_speed_change = False
 
-                # ── deceleración al final del segmento ──
+                # ── deceleration at the end of the segment ──
                 elif final_speed_change:
                     x_plan += self.compute_lin_or_ang_distance(
                         pose, corrected_traj[-1]["pose"], linear
@@ -840,25 +840,24 @@ class MoveGroupPythonIntefaceControl(Node):
         step: float = 0.002,
     ):
         """
-        Planifica una trayectoria cartesiana multi-segmento con control de
-        velocidad del EEF.
+        Plan a multi-segment Cartesian trajectory with EEF speed control.
 
-        Usa pymoveit2.plan(cartesian=True) para los segmentos y
-        pymoveit2.compute_fk() para la cinemática directa.
+        Uses pymoveit2.plan(cartesian=True) for the segments and
+        pymoveit2.compute_fk() for forward kinematics.
         """
         if EE_ang_speed is None:
             EE_ang_speed = []
         success = True
 
-        # Velocidades angulares por defecto
+        # Default angular speeds
         if not EE_ang_speed:
             EE_ang_speed = [s * 0.7 for s in EE_speed]
 
-        # Convertir a rad
+        # Convert to rad
         EE_ang_speed = [a * (math.pi / 180) for a in EE_ang_speed]
         max_ang_accel *= math.pi / 180
 
-        # Perfiles de velocidad con aceleración nula en extremos
+        # Speed profiles with zero acceleration at the endpoints
         EE_speed_aux = [0] + list(EE_speed) + [0]
         EE_ang_speed_aux = [0] + list(EE_ang_speed) + [0]
         v_change = []
@@ -886,7 +885,7 @@ class MoveGroupPythonIntefaceControl(Node):
                 }
             )
 
-        # ── 1. Planificar segmentos cartesianos con pymoveit2.plan(cartesian=True) ──
+        # ── 1. Plan Cartesian segments with pymoveit2.plan(cartesian=True) ──
         all_plans = []
         joint_names = None
 
@@ -899,7 +898,7 @@ class MoveGroupPythonIntefaceControl(Node):
             return None, False
 
         for traj in waypoints_list:
-            # traj es una lista de Poses; el último elemento es el objetivo
+            # traj is a list of Poses; the last element is the target
             target = traj[-1]
             try:
                 trajectory = self._moveit2.plan(
@@ -921,7 +920,7 @@ class MoveGroupPythonIntefaceControl(Node):
                 self.get_logger().error("Cartesian plan returned None.")
                 return None, False
 
-            # pymoveit2.plan() devuelve JointTrajectory; envolver en RobotTrajectory
+            # pymoveit2.plan() returns a JointTrajectory; wrap it in RobotTrajectory
             rt = RobotTrajectory()
             rt.joint_trajectory = trajectory
             all_plans.append(rt)
@@ -931,7 +930,7 @@ class MoveGroupPythonIntefaceControl(Node):
 
         self._moveit2.clear_goal_constraints()
 
-        # ── 2. FK para cada waypoint con pymoveit2.compute_fk() ──
+        # ── 2. FK for each waypoint with pymoveit2.compute_fk() ──
         traj_poses = []
         traj_mov_position = []
         traj_mov_angle = []
@@ -969,14 +968,14 @@ class MoveGroupPythonIntefaceControl(Node):
             traj_mov_position.append(traj_mov_i_pos)
             traj_mov_angle.append(traj_mov_i_ang)
 
-        # ── 3. Límites de velocidad articular (desde URDF, bajo demanda) ──
+        # ── 3. Joint velocity limits (from URDF, on demand) ──
         if self._vel_limit is None:
             self._vel_limit = self._load_vel_limits(
                 joint_names if joint_names else self.JOINT_NAMES
             )
         vel_limit = self._vel_limit
 
-        # ── 4. Ajustar velocidades (linear + angular) ──
+        # ── 4. Adjust speeds (linear + angular) ──
         corrected_traj, success_lin = self.adjust_plan_speed(
             traj_poses,
             EE_speed_aux,
@@ -998,7 +997,7 @@ class MoveGroupPythonIntefaceControl(Node):
         if not success_lin or not success_ang:
             success = False
 
-        # ── 5. Fusionar correcciones lineales + angulares (tomar el dt mayor) ──
+        # ── 5. Merge linear + angular corrections (take the larger dt) ──
         first_accel = True
         t_accel = 0.0
         t_dec = 0.0
@@ -1020,7 +1019,7 @@ class MoveGroupPythonIntefaceControl(Node):
                     if (i + 1) < (len(corrected_traj) - 1):
                         t_dec = full_corrected_traj[i + 1]["time"]
 
-        # ── 6. Aplicar límites articulares ──
+        # ── 6. Apply joint limits ──
         n_joints = len(all_plans[0].joint_trajectory.points[0].positions)
         zero_Jvel = [0.0] * n_joints
         full_corrected_traj_with_limits = copy.deepcopy(full_corrected_traj)
@@ -1171,12 +1170,12 @@ class MoveGroupPythonIntefaceControl(Node):
 
     def _load_vel_limits(self, joint_names: list) -> dict:
         """
-        Carga los límites de velocidad articular (90 % del URDF).
-        Intenta varias fuentes en orden: parámetro local, servicio de
-        parámetros de move_group, robot_state_publisher. Si ninguna
-        funciona, devuelve dict vacío (sin enforce de límites).
+        Load joint velocity limits (90 % of the URDF).
+        Try several sources in order: local parameter, move_group parameter
+        service, robot_state_publisher. If none works, return an empty dict
+        (no limit enforcement).
         """
-        # 1. Intentar parámetro declarado localmente
+        # 1. Try the locally declared parameter
         try:
             self.declare_parameter("robot_description", "")
             desc = self.get_parameter("robot_description").value
@@ -1185,7 +1184,7 @@ class MoveGroupPythonIntefaceControl(Node):
         except Exception:
             pass
 
-        # 2. Intentar servicio GetParameters de move_group
+        # 2. Try the GetParameters service from move_group
         from rcl_interfaces.srv import GetParameters
 
         for srv_name in [
@@ -1219,7 +1218,7 @@ class MoveGroupPythonIntefaceControl(Node):
 
     @staticmethod
     def _parse_vel_limits(urdf_string: str, joint_names: list) -> dict:
-        """Extrae los límites de velocidad de un URDF como string."""
+        """Extract velocity limits from a URDF string."""
         vel_limit = {}
         try:
             root = ET.fromstring(urdf_string)
@@ -1329,7 +1328,7 @@ def main(args=None):
             target.orientation.z = quat[2] / q_norm
             target.orientation.w = quat[3] / q_norm
 
-            # Approach pose con control de velocidad
+            # Approach pose with speed control
             target.position.x = x0
             target.position.y = y0
             target.position.z = z0 + offset
