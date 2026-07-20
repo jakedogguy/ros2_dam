@@ -7,19 +7,7 @@
 
 ROS2: **Direct Application Method** — Custom framework for KUKA LBR robots, designed for robotic development and research at the [Universitat Politècnica de València (UPV)](https://www.upv.es/). Built on top of [`lbr_fri_ros2_stack`](https://github.com/lbr-stack/lbr_fri_ros2_stack), this repository provides a fully scripted, reproducible environment for simulation and motion planning of KUKA iiwa robots.
 
-Supported robots: `iiwa7`
-
-<table>
-  <tr>
-    <th align="left" width="25%">LBR IIWA 7 R800</th>
-  </tr>
-  <tr>
-    <td align="center">
-    <!-- TODO: poner los gifs de demo para la muestra -->
-      <i>Image / GIF — iiwa7</i>
-    </td>
-  </tr>
-</table>
+Supported robots: `iiwa14`
 
 ---
 
@@ -181,34 +169,6 @@ To kill all simulation processes (Gazebo, RViz2, controllers, orphan nodes):
 ```shell
 ./scripts/cleanup.sh
 ```
-
----
-
-## Demos
-
-<table>
-  <tr>
-    <th align="left" width="33%">Motion Planning</th>
-    <th align="left" width="33%">Gravity Compensation</th>
-    <th align="left" width="33%">Trajectory Execution</th>
-  </tr>
-  <tr>
-    <td align="center">
-      <!-- TODO: poner los gifs de demo para la muestra -->
-      <i>Image / GIF — Motion Planning</i>
-    </td>
-    <td align="center">
-    <!-- TODO: poner los gifs de demo para la muestra -->
-      <i>Image / GIF — Gravity Compensation</i>
-    </td>
-    <td align="center">
-      <!-- TODO: poner los gifs de demo para la muestra -->
-      <i>Image / GIF — Trajectory Execution</i>
-    </td>
-
-  </tr>
-</table>
-
 ---
 
 ## Scripts Reference
