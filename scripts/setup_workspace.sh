@@ -1,5 +1,5 @@
 #!/bin/bash
-
+# Author: gn6ks | email: pguifon@idf.upv.es
 set -e
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -13,7 +13,6 @@ print_header() {
     echo "==============================================================================="
     echo "  lbr_fri_ros2_stack custom code setup"
     echo "  ROS2 Direct Application Method"
-    echo "  Author: gn6ks"
     echo "==============================================================================="
     echo -e "${NC}"
 }

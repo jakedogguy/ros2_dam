@@ -1,4 +1,5 @@
 #!/bin/bash
+# Author: gn6ks | email: pguifon@idf.upv.es
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -10,7 +11,6 @@ echo ""
 echo -e "${CYAN}===============================================================================${NC}"
 echo -e "${CYAN}  ROS2 Installation Verification${NC}"
 echo -e "${CYAN}  ROS2 Direct Application Method${NC}"
-echo -e "${CYAN}  Author: gn6ks${NC}"
 echo -e "${CYAN}===============================================================================${NC}"
 echo ""
 

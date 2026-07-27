@@ -1,9 +1,5 @@
 #!/bin/bash
-#===============================================================================
-# ROS2 Direct Application Method
-# Author: gn6ks 
-# Email: pguifon@idf.upv.es
-#===============================================================================
+# Author: gn6ks | email: pguifon@idf.upv.es
 
 set -e  
 RED='\033[0;31m'
@@ -16,9 +12,8 @@ NC='\033[0m'
 print_header() {
     echo -e "${BLUE}"
     echo "==============================================================================="
-    echo "  iiwa7 Full Stack Reset (Gazebo + MoveIt2 + RViz2)"
+    echo "  iiwa14 Full Stack Reset (Gazebo + MoveIt2 + RViz2)"
     echo "  ROS2 Direct Application Method"
-    echo "  Author: gn6ks"
     echo "==============================================================================="
     echo -e "${NC}"
 }

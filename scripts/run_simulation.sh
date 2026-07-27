@@ -1,4 +1,5 @@
 #!/bin/bash
+# Author: gn6ks | email: pguifon@idf.upv.es
 
 set -e  
 RED='\033[0;31m'
@@ -11,9 +12,8 @@ NC='\033[0m'
 print_header() {
     echo -e "${BLUE}"
     echo "==============================================================================="
-    echo "  joint_trajectory_controller iiwa 7"
+    echo "  joint_trajectory_controller iiwa 14"
     echo "  ROS2 Direct Application Method"
-    echo "  Author: gn6ks"
     echo "==============================================================================="
     echo -e "${NC}"
 }

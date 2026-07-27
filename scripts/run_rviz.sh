@@ -1,5 +1,5 @@
 #!/bin/bash
-
+# Author: gn6ks | email: pguifon@idf.upv.es
 set -e  
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -11,10 +11,8 @@ NC='\033[0m'
 print_header() {
     echo -e "${BLUE}"
     echo "==============================================================================="
-    echo "  Gazebo iiwa 7 R800 Custom Build"
+    echo "  Gazebo iiwa 14 R800 Custom Build"
     echo "  ROS2 Direct Application Method"
-    echo "  Author: gn6ks"
-    echo "  Email: pguifon@idf.upv.es"
     echo "==============================================================================="
     echo -e "${NC}"
 }
