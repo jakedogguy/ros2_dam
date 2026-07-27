@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Maintainer: gn6ks | email: pguifon@idf.upv.es
+
 import copy
 import math
 import sys
