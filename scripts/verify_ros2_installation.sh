@@ -1,5 +1,5 @@
 #!/bin/bash
-# Author: gn6ks | email: pguifon@idf.upv.es
+# Author: pguifon@idf.upv.es
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'

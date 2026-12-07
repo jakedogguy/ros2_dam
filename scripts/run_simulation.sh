@@ -1,5 +1,5 @@
 #!/bin/bash
-# Author: gn6ks | email: pguifon@idf.upv.es
+# Author: pguifon@idf.upv.es
 
 set -e  
 RED='\033[0;31m'

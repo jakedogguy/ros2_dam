@@ -1,5 +1,5 @@
 #!/bin/bash
-# Author: gn6ks | email: pguifon@idf.upv.es
+# Author: pguifon@idf.upv.es
 set -e
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -142,7 +142,7 @@ workspace_creation() {
 
     print_info "Clonning idf_lbr_fri_ros2_stack | branch: jazzy"
     if [ ! -d "src/lbr_fri_ros2_stack" ]; then
-        git clone https://github.com/gn6ks/idf_lbr_fri_ros2_stack.git -b jazzy src/lbr_fri_ros2_stack
+        git clone https://github.com/jakedogguy/idf_lbr_fri_ros2_stack.git -b jazzy src/lbr_fri_ros2_stack
     else
         print_info "lbr-stack already exists"
     fi
