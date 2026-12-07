@@ -112,6 +112,13 @@ installation_development_tools() {
         python3-vcstool \
         wget
 
+    # Python deps used by demos/static_demo*.py (MoveIt2 wrapper + euler/quaternion helpers)
+    print_info "Installing demo dependencies (pymoveit2, tf_transformations)..."
+    sudo apt install -y \
+        ros-jazzy-pymoveit2 \
+        ros-jazzy-tf-transformations \
+        python3-transforms3d
+
     print_info "Initializing rosdep..."
     if [ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]; then
         sudo rosdep init
