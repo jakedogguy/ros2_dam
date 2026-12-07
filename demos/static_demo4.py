@@ -18,6 +18,8 @@ from moveit_msgs.msg import DisplayTrajectory, RobotTrajectory
 
 # pymoveit2: stable wrapper around the MoveIt2 API
 from pymoveit2 import MoveIt2
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from tf_transformations import quaternion_from_euler
@@ -121,12 +123,14 @@ class MoveGroupPythonIntefaceControl(Node):
     def __init__(self):
         super().__init__("move_group_control", namespace="/lbr")
 
+        self._cb_group = ReentrantCallbackGroup()
         self._moveit2 = MoveIt2(
             node=self,
             joint_names=self.JOINT_NAMES,
             base_link_name=self.BASE_LINK,
             end_effector_name=self.EEF_LINK,
             group_name=self.GROUP_NAME,
+            callback_group=self._cb_group,
         )
 
         # publisher for RViz2 to visualize planned trajectories
@@ -148,10 +152,14 @@ class MoveGroupPythonIntefaceControl(Node):
         self._fx_window: deque = deque(maxlen=WINDOW_SIZE)
         self._fy_window: deque = deque(maxlen=WINDOW_SIZE)
         self._fz_window: deque = deque(maxlen=WINDOW_SIZE)
+
+        self.get_logger().info("MoveGroupPythonIntefaceControl created.")
+
+    # needs the background executor running: subscriptions only deliver data while spun
+    def start(self):
         self._discover_ft_topic()
         if self._active_ft_topic is None:
             self.get_logger().warn("No FT sensor topic found.")
-
         self.get_logger().info("MoveGroupPythonIntefaceControl ready.")
 
     def _wait_for_moveit_services(self, timeout: float = 15.0):
@@ -187,16 +195,20 @@ class MoveGroupPythonIntefaceControl(Node):
                     self._active_ft_topic = t
                 ev.set()
 
-            sub = self.create_subscription(WrenchStamped, topic, _cb, 10)
-            deadline = time.time() + timeout_per_topic
-            while time.time() < deadline and not found.is_set():
-                rclpy.spin_once(self, timeout_sec=0.1)
+            sub = self.create_subscription(
+                WrenchStamped, topic, _cb, 10, callback_group=self._cb_group
+            )
+            found.wait(timeout=timeout_per_topic)
 
             if found.is_set():
                 self.get_logger().info(f"  -> FT topic active: {topic}")
                 self.destroy_subscription(sub)
                 self._ft_sub = self.create_subscription(
-                    WrenchStamped, topic, self._wrench_cb, 10
+                    WrenchStamped,
+                    topic,
+                    self._wrench_cb,
+                    10,
+                    callback_group=self._cb_group,
                 )
                 return
             self.destroy_subscription(sub)
@@ -226,9 +238,7 @@ class MoveGroupPythonIntefaceControl(Node):
             self._fx_window.clear()
             self._fy_window.clear()
             self._fz_window.clear()
-        deadline = time.time() + max(settle_time, 0.05)
-        while time.time() < deadline:
-            rclpy.spin_once(self, timeout_sec=0.05)
+        time.sleep(max(settle_time, 0.05))
         with self._wrench_lock:
             filled = len(self._fx_window) >= self._fx_window.maxlen
         if not filled:
@@ -239,13 +249,7 @@ class MoveGroupPythonIntefaceControl(Node):
 
     def wait_for_joint_state(self, timeout_sec: float = 10.0) -> bool:
         """Wait for a joint state message on /joint_states."""
-        start = self.get_clock().now()
-        while self._moveit2.joint_state is None:
-            rclpy.spin_once(self, timeout_sec=0.1)
-            elapsed = (self.get_clock().now() - start).nanoseconds * 1e-9
-            if elapsed > timeout_sec:
-                return False
-        return True
+        return self._moveit2.wait_for_joint_state(timeout_sec=timeout_sec)
 
     def _get_current_eef_pose(self) -> Pose:
         """returns the current pose of the end effector as a geometry_msgs/Pose"""
@@ -1195,7 +1199,10 @@ class MoveGroupPythonIntefaceControl(Node):
                 req = GetParameters.Request()
                 req.names = ["robot_description"]
                 future = client.call_async(req)
-                rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+                done = threading.Event()
+                future.add_done_callback(lambda _f: done.set())
+                if not done.wait(timeout=2.0):
+                    continue
                 result = future.result()
                 if result and result.values:
                     desc = result.values[0].string_value
@@ -1240,23 +1247,30 @@ def main(args=None):
 
     rclpy.init(args=args)
     control = MoveGroupPythonIntefaceControl()
-    control.get_logger().info(
-        f"Cartesian speed (approach/retraction): {move_speed:.1f} mm/s"
-    )
 
-    control.get_logger().info("Waiting for first /joint_states message…")
-    if not control.wait_for_joint_state(timeout_sec=10.0):
-        control.get_logger().error(
-            "No /joint_states message received after 10s. "
-            "Check that the robot driver/simulation is publishing "
-            "that topic and the namespace ('/lbr') is correct."
-        )
-        control.destroy_node()
-        rclpy.shutdown()
-        return
-    control.get_logger().info("joint_state received. Starting demo.")
+    # pymoveit2 blocking calls wait on futures that only complete while an executor spins,
+    # so the node is spun in a background thread and the demo logic runs in the main thread
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(control)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
 
     try:
+        control.start()
+        control.get_logger().info(
+            f"Cartesian speed (approach/retraction): {move_speed:.1f} mm/s"
+        )
+
+        control.get_logger().info("Waiting for first /joint_states message…")
+        if not control.wait_for_joint_state(timeout_sec=10.0):
+            control.get_logger().error(
+                "No /joint_states message received after 10s. "
+                "Check that the robot driver/simulation is publishing "
+                "that topic and the namespace ('/lbr') is correct."
+            )
+            return
+        control.get_logger().info("joint_state received. Starting demo.")
+
         offset = 0.1
 
         # SPONGES = [
@@ -1396,8 +1410,10 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        executor.shutdown()
         control.destroy_node()
         rclpy.shutdown()
+        spin_thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":
