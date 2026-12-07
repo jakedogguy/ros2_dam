@@ -2,12 +2,15 @@
 # Maintainer: gn6ks | email: pguifon@idf.upv.es
 
 import copy
+import csv
 import math
 import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import deque
+from datetime import datetime
+from pathlib import Path
 
 import PyKDL
 import rclpy
@@ -24,12 +27,13 @@ from moveit_msgs.msg import (
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
 
 # pymoveit2: stable wrapper around the MoveIt2 API
-from pymoveit2 import MoveIt2
+from pymoveit2 import MoveIt2, MoveIt2State
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import JointState
+from tf2_ros import Buffer, TransformListener
 from tf_transformations import quaternion_from_euler
 from trajectory_msgs.msg import JointTrajectoryPoint
 
@@ -44,6 +48,22 @@ WINDOW_SIZE = 5
 # so MoveIt sees the press as self-collision unless these pairs are allowed
 CONTACT_SURFACE_LINK = "lbr_base_link"
 CONTACT_TOOL_LINKS = ["tool_layer1", "tool_layer2", "tool_layer3"]
+
+# outermost sponge layer: the face of its collision cylinder is what touches the surface
+CONTACT_FACE_LINK = "tool_layer3"
+# last link rigid to the arm, upstream of the passive sponge layers
+FLANGE_LINK = "tool_base"
+SPONGE_JOINTS = ["tool_layer1_joint", "tool_layer2_joint", "tool_layer3_joint"]
+# touch-off thresholds: summed layer compression (sim) or tared force norm (no layer joints)
+CONTACT_COMPRESSION_M = 5e-5
+CONTACT_FORCE_N = 0.3
+PRECONTACT_GAP_M = 0.005
+DATA_DIR = Path(__file__).resolve().parents[1] / "data_demo"
+CSV_HEADER = [
+    "t_s", "sponge", "phase", "target_penetration_mm", "speed_mm_s",
+    "ee_z_mm", "penetration_mm", "comp_layer1_mm", "comp_layer2_mm",
+    "comp_layer3_mm", "comp_total_mm", "fx_n", "fy_n", "fz_n", "f_norm_n",
+]
 
 
 class EEF:
@@ -172,6 +192,28 @@ class MoveGroupPythonIntefaceControl(Node):
         self._fx_window: deque = deque(maxlen=WINDOW_SIZE)
         self._fy_window: deque = deque(maxlen=WINDOW_SIZE)
         self._fz_window: deque = deque(maxlen=WINDOW_SIZE)
+        self._ft_offset = (0.0, 0.0, 0.0)
+        self._tare_samples: list | None = None
+
+        self._robot_description: str | None = None
+        self._flange_to_ee: PyKDL.Frame | None = None
+        self._tf_buffer = Buffer()
+        self._tf_listener = TransformListener(self._tf_buffer, self)
+
+        self._sponge_lock = threading.Lock()
+        self._sponge_compression: list[float] | None = None
+        self.create_subscription(
+            JointState,
+            "joint_states",
+            self._sponge_js_cb,
+            10,
+            callback_group=self._cb_group,
+        )
+
+        self._csv_lock = threading.Lock()
+        self._csv_file = None
+        self._csv_writer = None
+        self._csv_context = {}
 
         self.get_logger().info("MoveGroupPythonIntefaceControl created.")
 
@@ -235,20 +277,121 @@ class MoveGroupPythonIntefaceControl(Node):
         self.get_logger().warn("No FT sensor publishing data.")
 
     def _wrench_cb(self, msg: WrenchStamped):
+        f = msg.wrench.force
         with self._wrench_lock:
-            f = msg.wrench.force
             self._fx_window.append(f.x)
             self._fy_window.append(f.y)
             self._fz_window.append(f.z)
+            if self._tare_samples is not None:
+                self._tare_samples.append((f.x, f.y, f.z))
+            ox, oy, oz = self._ft_offset
+        self._log_sample(msg, f.x - ox, f.y - oy, f.z - oz)
 
     def get_force(self) -> tuple[float, float, float]:
+        """Window-averaged force with the tare offset removed."""
         with self._wrench_lock:
             if not self._fx_window:
                 return 0.0, 0.0, 0.0
             fx = sum(self._fx_window) / len(self._fx_window)
             fy = sum(self._fy_window) / len(self._fy_window)
             fz = sum(self._fz_window) / len(self._fz_window)
-        return fx, fy, fz
+            ox, oy, oz = self._ft_offset
+        return fx - ox, fy - oy, fz - oz
+
+    # tool weight projects differently on the sensor axes for each orientation,
+    # so the tare must be taken in the same orientation as the press, without contact
+    def tare_force(self, duration: float = 1.0) -> bool:
+        if self._active_ft_topic is None:
+            self.get_logger().warn("tare_force: no FT topic available.")
+            return False
+        with self._wrench_lock:
+            self._tare_samples = []
+        time.sleep(duration)
+        with self._wrench_lock:
+            samples, self._tare_samples = self._tare_samples, None
+            if not samples:
+                self.get_logger().warn("tare_force: no FT samples received.")
+                return False
+            n = len(samples)
+            self._ft_offset = tuple(sum(v[i] for v in samples) / n for i in range(3))
+        ox, oy, oz = self._ft_offset
+        self.get_logger().info(
+            f"FT tared ({n} samples): offset Fx={ox:+.3f} Fy={oy:+.3f} Fz={oz:+.3f} N"
+        )
+        return True
+
+    def _sponge_js_cb(self, msg: JointState):
+        if SPONGE_JOINTS[0] not in msg.name:
+            return
+        # prismatic layers move negative when compressed
+        comp = [-msg.position[msg.name.index(j)] for j in SPONGE_JOINTS]
+        with self._sponge_lock:
+            self._sponge_compression = comp
+
+    def get_sponge_compression(self) -> list[float] | None:
+        """Per-layer compression in metres, or None if the layer joints are not published."""
+        with self._sponge_lock:
+            return None if self._sponge_compression is None else list(self._sponge_compression)
+
+    def get_ee_z(self) -> float | None:
+        """Height in BASE_LINK of the rigid virtual tip (flange TF + uncompressed tool offset)."""
+        if self._flange_to_ee is None:
+            desc = self._fetch_robot_description()
+            if desc is None:
+                return None
+            self._flange_to_ee = self._chain_frame(ET.fromstring(desc), FLANGE_LINK, self.EEF_LINK)
+        try:
+            tf = self._tf_buffer.lookup_transform(self.BASE_LINK, FLANGE_LINK, rclpy.time.Time())
+        except Exception:
+            return None
+        t, r = tf.transform.translation, tf.transform.rotation
+        flange = PyKDL.Frame(PyKDL.Rotation.Quaternion(r.x, r.y, r.z, r.w), PyKDL.Vector(t.x, t.y, t.z))
+        return (flange * self._flange_to_ee).p[2]
+
+    def start_recording(self, sponge_name: str) -> Path:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        path = DATA_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_{sponge_name}.csv"
+        with self._csv_lock:
+            self._csv_file = open(path, "w", newline="")
+            self._csv_writer = csv.writer(self._csv_file)
+            self._csv_writer.writerow(CSV_HEADER)
+            self._csv_context = {"sponge": sponge_name, "phase": "idle", "p": 0.0, "s": 0.0, "z0": None}
+        self.get_logger().info(f"Recording to {path}")
+        return path
+
+    def set_phase(self, phase: str, penetration: float = 0.0, speed: float = 0.0, z0=None):
+        with self._csv_lock:
+            self._csv_context.update(phase=phase, p=penetration, s=speed)
+            if z0 is not None:
+                self._csv_context["z0"] = z0
+
+    def stop_recording(self):
+        with self._csv_lock:
+            if self._csv_file is not None:
+                self._csv_file.close()
+            self._csv_file = None
+            self._csv_writer = None
+
+    def _log_sample(self, msg: WrenchStamped, fx: float, fy: float, fz: float):
+        with self._csv_lock:
+            if self._csv_writer is None:
+                return
+            ctx = dict(self._csv_context)
+        ee_z = self.get_ee_z()
+        comp = self.get_sponge_compression()
+        pen = (ctx["z0"] - ee_z) * 1000 if (ee_z is not None and ctx["z0"] is not None) else ""
+        row = [
+            f"{msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9:.4f}",
+            ctx["sponge"], ctx["phase"], f"{ctx['p'] * 1000:.3f}", f"{ctx['s']:.2f}",
+            "" if ee_z is None else f"{ee_z * 1000:.4f}",
+            "" if pen == "" else f"{pen:.4f}",
+            *(["", "", ""] if comp is None else [f"{c * 1000:.4f}" for c in comp]),
+            "" if comp is None else f"{sum(comp) * 1000:.4f}",
+            f"{fx:.4f}", f"{fy:.4f}", f"{fz:.4f}", f"{math.sqrt(fx**2 + fy**2 + fz**2):.4f}",
+        ]
+        with self._csv_lock:
+            if self._csv_writer is not None:
+                self._csv_writer.writerow(row)
 
     def reset_force(self, settle_time: float = 0.3) -> bool:
         if self._active_ft_topic is None:
@@ -323,12 +466,23 @@ class MoveGroupPythonIntefaceControl(Node):
         """Wait for a joint state message on /joint_states."""
         return self._moveit2.wait_for_joint_state(timeout_sec=timeout_sec)
 
-    def _get_current_eef_pose(self) -> Pose:
-        """returns the current pose of the end effector as a geometry_msgs/Pose"""
+    # lbr_link_ee hangs from the passive sponge layers and KDL treats them as IK variables,
+    # so planning from a compressed state "unloads" by stretching the layers instead of moving
+    # the arm; plan and do FK with the layers at rest, i.e. a virtual tip rigid to the flange
+    def _rigid_tool_state(self) -> JointState | None:
         js = self._moveit2.joint_state
         if js is None:
             self.wait_for_joint_state(timeout_sec=2.0)
             js = self._moveit2.joint_state
+        if js is None:
+            return None
+        rigid = copy.deepcopy(js)
+        rigid.position = [0.0 if n in SPONGE_JOINTS else v for n, v in zip(js.name, js.position)]
+        return rigid
+
+    def _get_current_eef_pose(self) -> Pose:
+        """returns the current pose of the (rigid, virtual) end effector as a geometry_msgs/Pose"""
+        js = self._rigid_tool_state()
         if js is None:
             self.get_logger().error("No joint_state available.")
             return Pose()
@@ -430,24 +584,30 @@ class MoveGroupPythonIntefaceControl(Node):
         time.sleep(0.5)
         return executed
 
-    def go_to_pose_speed(
-        self, pose: Pose, speed=10.0, ang_speed=None, accel=100.0
-    ) -> bool:
-        """Execute a cartesian movement at a given speed (mm/s)."""
+    def plan_pose_speed(self, pose: Pose, speed=10.0, ang_speed=None, accel=100.0, rigid_tool=True):
+        """Plan a cartesian move at a given speed (mm/s); returns (trajectory, success)."""
         if ang_speed is None:
             ang_speed = []
         try:
             current_pose = self._get_current_eef_pose()
             waypoints = [[copy.deepcopy(current_pose), copy.deepcopy(pose)]]
             trajectory, success = self.compute_cartesian_path_velocity_control(
-                waypoints, [speed], EE_ang_speed=ang_speed, max_linear_accel=accel
+                waypoints, [speed], EE_ang_speed=ang_speed, max_linear_accel=accel,
+                rigid_tool=rigid_tool,
             )
         except Exception as exc:
             self.get_logger().error(f"Error planning at {speed} mm/s: {exc!r}")
-            return False
-
+            return None, False
         if trajectory is None:
             self.get_logger().error(f"Could not plan move at {speed} mm/s.")
+        return trajectory, success
+
+    def go_to_pose_speed(
+        self, pose: Pose, speed=10.0, ang_speed=None, accel=100.0, rigid_tool=True
+    ) -> bool:
+        """Execute a cartesian movement at a given speed (mm/s)."""
+        trajectory, success = self.plan_pose_speed(pose, speed, ang_speed, accel, rigid_tool)
+        if trajectory is None:
             return False
 
         if not success:
@@ -458,6 +618,103 @@ class MoveGroupPythonIntefaceControl(Node):
         executed = self._plan_and_execute(trajectory, success)
         time.sleep(0.5)
         return executed
+
+    # upward cartesian plans are unreliable (IK compresses the layers instead of lifting the arm),
+    # so every retreat replays the matching downward trajectory backwards: exact same path and
+    # velocity profile, which also keeps loading and unloading symmetric
+    @staticmethod
+    def reverse_trajectory(trajectory: RobotTrajectory) -> RobotTrajectory:
+        jt = trajectory.joint_trajectory
+        total = jt.points[-1].time_from_start.sec + jt.points[-1].time_from_start.nanosec * 1e-9
+        rev = RobotTrajectory()
+        rev.joint_trajectory.header = jt.header
+        rev.joint_trajectory.joint_names = list(jt.joint_names)
+        for pt in reversed(jt.points):
+            t = total - (pt.time_from_start.sec + pt.time_from_start.nanosec * 1e-9)
+            new = JointTrajectoryPoint()
+            new.positions = list(pt.positions)
+            new.velocities = [-v for v in pt.velocities]
+            new.accelerations = list(pt.accelerations)
+            new.time_from_start = Duration(sec=int(t), nanosec=int(round((t % 1) * 1e9)) % 1_000_000_000)
+            rev.joint_trajectory.points.append(new)
+        return rev
+
+    def current_arm_joints(self) -> list[float] | None:
+        js = self._moveit2.joint_state
+        if js is None:
+            return None
+        return [js.position[js.name.index(n)] for n in self.JOINT_NAMES]
+
+    def move_arm_joints(self, target: list[float], duration: float) -> bool:
+        """Straight joint-space move over a fixed duration (for short, collision-free hops)."""
+        start = self.current_arm_joints()
+        if start is None:
+            return False
+        rt = RobotTrajectory()
+        rt.joint_trajectory.joint_names = list(self.JOINT_NAMES)
+        n = max(2, int(duration * 50))
+        for k in range(n + 1):
+            # smoothstep so the move starts and ends at rest
+            u = k / n
+            w = u * u * (3 - 2 * u)
+            pt = JointTrajectoryPoint()
+            pt.positions = [a + (b - a) * w for a, b in zip(start, target)]
+            t = duration * u
+            pt.time_from_start = Duration(sec=int(t), nanosec=int(round((t % 1) * 1e9)) % 1_000_000_000)
+            rt.joint_trajectory.points.append(pt)
+        return self._plan_and_execute(rt)
+
+    def _contact_detected(self) -> bool:
+        comp = self.get_sponge_compression()
+        if comp is not None:
+            return sum(comp) > CONTACT_COMPRESSION_M
+        fx, fy, fz = self.get_force()
+        return math.sqrt(fx**2 + fy**2 + fz**2) > CONTACT_FORCE_N
+
+    # touch-off: descend slowly and stop at the first compression/force reading, so z0 comes
+    # from the actual contact instead of only from geometry; layer compression is added back
+    # to undo the overshoot between contact and stop
+    def detect_contact(self, pose_end: Pose, speed: float = 2.0) -> float | None:
+        start_joints = self.current_arm_joints()
+        trajectory, _ = self.plan_pose_speed(pose_end, speed, accel=50.0)
+        if trajectory is None or start_joints is None:
+            return None
+        jt = trajectory.joint_trajectory
+        if not self._moveit2.execute(jt):
+            self.get_logger().error("detect_contact: execution was not accepted.")
+            return None
+        contact = False
+        seen_active = False
+        deadline = time.time() + 5.0 + jt.points[-1].time_from_start.sec
+        while time.time() < deadline:
+            if self._contact_detected():
+                contact = True
+                self._moveit2.cancel_execution()
+                break
+            if self._moveit2.query_state() != MoveIt2State.IDLE:
+                seen_active = True
+            elif seen_active:
+                break
+            time.sleep(0.002)
+        self._moveit2.wait_until_executed(timeout_sec=5.0)
+        time.sleep(0.5)
+        ee_z = self.get_ee_z()
+        comp = self.get_sponge_compression()
+        if not self.move_arm_joints(start_joints, duration=3.0):
+            self.get_logger().error("detect_contact: could not return to the probing start.")
+            return None
+        if not contact:
+            self.get_logger().error("detect_contact: no contact within the probing range.")
+            return None
+        if ee_z is None:
+            self.get_logger().error("detect_contact: no TF for the end effector.")
+            return None
+        z_contact = ee_z + (sum(comp) if comp is not None else 0.0)
+        self.get_logger().info(
+            f"Contact detected: ee z={ee_z:.4f} m, compression="
+            f"{'n/a' if comp is None else f'{sum(comp) * 1000:.3f} mm'} -> z0={z_contact:.4f} m"
+        )
+        return z_contact
 
     def frame_to_pose(self, frame: PyKDL.Frame) -> Pose:
         pose = Pose()
@@ -917,6 +1174,7 @@ class MoveGroupPythonIntefaceControl(Node):
         extra_info: bool = False,
         step: float = 0.002,
         min_fraction: float = 0.999,
+        rigid_tool: bool = True,
     ):
         """
         Planifies a multi-segment cartesian path with EEF speed control.
@@ -968,10 +1226,7 @@ class MoveGroupPythonIntefaceControl(Node):
         all_plans = []
         joint_names = None
 
-        current_js = self._moveit2.joint_state
-        if current_js is None:
-            self.wait_for_joint_state(timeout_sec=2.0)
-            current_js = self._moveit2.joint_state
+        current_js = self._rigid_tool_state()
         if current_js is None:
             self.get_logger().error("No joint_state available for planning.")
             return None, False
@@ -988,6 +1243,7 @@ class MoveGroupPythonIntefaceControl(Node):
                         target.orientation.z,
                         target.orientation.w,
                     ],
+                    start_joint_state=current_js,
                     cartesian=True,
                     cartesian_max_step=step,
                     # reject truncated paths instead of silently stopping short of the target
@@ -1002,6 +1258,18 @@ class MoveGroupPythonIntefaceControl(Node):
                     f"Cartesian plan returned None: {self._moveit2.last_failure()}"
                 )
                 return None, False
+
+            # the controller ignores passive joints, so a plan that moves them would not reach the target
+            layer_idx = [i for i, n in enumerate(trajectory.joint_names) if n in SPONGE_JOINTS]
+            layer_motion = max((abs(pt.positions[i]) for pt in trajectory.points for i in layer_idx), default=0.0)
+            if layer_motion > 1e-6:
+                if rigid_tool:
+                    self.get_logger().error("Cartesian plan moves the passive sponge joints; rejected.")
+                    return None, False
+                self.get_logger().warn(
+                    f"Free-space plan moves passive sponge joints ({layer_motion * 1000:.2f} mm); "
+                    "target accuracy reduced by that amount."
+                )
 
             # pymoveit2.plan() returns JointTrajectory; wrap in RobotTrajectory
             rt = RobotTrajectory()
@@ -1251,54 +1519,93 @@ class MoveGroupPythonIntefaceControl(Node):
             return new_plan, success, t_accel, t_dec
         return new_plan, success
 
-    def _load_vel_limits(self, joint_names: list) -> dict:
-        """
-        Load joint velocity limits (90 % of URDF).
-        Try several sources in order: local parameter, move_group parameter service,
-        robot_state_publisher. If none works, return empty dict (no limit enforcement).
-        """
-        try:
-            self.declare_parameter("robot_description", "")
-            desc = self.get_parameter("robot_description").value
-            if desc:
-                return self._parse_vel_limits(desc, joint_names)
-        except Exception:
-            pass
-
-        # GetParameters from move_group
+    def _fetch_robot_description(self) -> str | None:
+        """URDF string from move_group or robot_state_publisher (cached)."""
+        if self._robot_description:
+            return self._robot_description
         from rcl_interfaces.srv import GetParameters
 
         for srv_name in [
             "/lbr/move_group/get_parameters",
             "/lbr/robot_state_publisher/get_parameters",
         ]:
+            client = self.create_client(GetParameters, srv_name)
             try:
-                client = self.create_client(GetParameters, srv_name)
-                if not client.wait_for_service(timeout_sec=1.0):
-                    continue
                 req = GetParameters.Request()
                 req.names = ["robot_description"]
-                future = client.call_async(req)
-                done = threading.Event()
-                future.add_done_callback(lambda _f: done.set())
-                if not done.wait(timeout=2.0):
-                    continue
-                result = future.result()
-                if result and result.values:
-                    desc = result.values[0].string_value
-                    if desc:
-                        self.get_logger().info(
-                            f"robot_description retrieved via {srv_name}."
-                        )
-                        return self._parse_vel_limits(desc, joint_names)
-            except Exception:
-                continue
+                result = self._call_service(client, req, timeout_sec=2.0)
+                if result and result.values and result.values[0].string_value:
+                    self.get_logger().info(f"robot_description retrieved via {srv_name}.")
+                    self._robot_description = result.values[0].string_value
+                    return self._robot_description
+            finally:
+                self.destroy_client(client)
+        return None
 
+    def _load_vel_limits(self, joint_names: list) -> dict:
+        """Joint velocity limits (90 % of URDF); empty dict disables enforcement."""
+        desc = self._fetch_robot_description()
+        if desc:
+            return self._parse_vel_limits(desc, joint_names)
         self.get_logger().warn(
             "Could not retrieve robot_description; "
             "joint velocity limits will NOT be enforced."
         )
         return {}
+
+    @staticmethod
+    def _origin_frame(element) -> PyKDL.Frame:
+        origin = element.find("origin") if element is not None else None
+        xyz = [0.0, 0.0, 0.0] if origin is None else [float(v) for v in origin.get("xyz", "0 0 0").split()]
+        rpy = [0.0, 0.0, 0.0] if origin is None else [float(v) for v in origin.get("rpy", "0 0 0").split()]
+        return PyKDL.Frame(PyKDL.Rotation.RPY(*rpy), PyKDL.Vector(*xyz))
+
+    def _chain_frame(self, root, from_link: str, to_link: str) -> PyKDL.Frame:
+        """Pose of to_link in from_link following URDF joint origins (passive joints at 0)."""
+        by_child = {j.find("child").get("link"): j for j in root.findall("joint")}
+        frame = PyKDL.Frame()
+        link = to_link
+        while link != from_link:
+            joint = by_child[link]
+            frame = self._origin_frame(joint) * frame
+            link = joint.find("parent").get("link")
+        return frame
+
+    # z0 is where lbr_link_ee sits when the sponge face first touches the surface,
+    # computed from the URDF so it follows any change of cart, screen or tool geometry
+    def compute_contact_z0(self, x: float, y: float) -> float | None:
+        desc = self._fetch_robot_description()
+        if desc is None:
+            self.get_logger().error("compute_contact_z0: no robot_description.")
+            return None
+        root = ET.fromstring(desc)
+        link = {l.get("name"): l for l in root.findall("link")}
+
+        col = link[CONTACT_SURFACE_LINK].find("collision")
+        size = [float(v) for v in col.find("geometry/box").get("size").split()]
+        box = self._origin_frame(col)
+        surface_to_base = self._chain_frame(root, CONTACT_SURFACE_LINK, self.BASE_LINK).Inverse()
+        top = surface_to_base * (box * PyKDL.Vector(0.0, 0.0, size[2] / 2))
+
+        # warn if the press point (x, y) falls outside the box footprint
+        local = (surface_to_base * box).Inverse() * PyKDL.Vector(x, y, top[2])
+        if abs(local[0]) > size[0] / 2 or abs(local[1]) > size[1] / 2:
+            self.get_logger().warn(
+                f"Press point ({x:.3f}, {y:.3f}) is outside the {CONTACT_SURFACE_LINK} box top."
+            )
+
+        face_col = link[CONTACT_FACE_LINK].find("collision")
+        face_z = self._origin_frame(face_col).p[2] + float(face_col.find("geometry/cylinder").get("length")) / 2
+        ee_z = self._chain_frame(root, CONTACT_FACE_LINK, self.EEF_LINK).p[2]
+        ee_beyond_face = ee_z - face_z
+
+        # assumes the tool axis points straight down (R=-pi, P=0)
+        z0 = top[2] - ee_beyond_face
+        self.get_logger().info(
+            f"Surface top z={top[2]:.4f} m, ee {ee_beyond_face * 1000:.2f} mm beyond sponge face "
+            f"-> geometric contact z0={z0:.4f} m"
+        )
+        return z0
 
     @staticmethod
     def _parse_vel_limits(urdf_string: str, joint_names: list) -> dict:
@@ -1354,19 +1661,14 @@ def main(args=None):
 
         offset = 0.1
 
-        # SPONGES = [
-        #     {"name": "green",  "R": -math.pi,           "P": -4.15,  "z0": 0.3651},
-        #     {"name": "yellow", "R": -math.pi - 0.2,      "P": -4.10,  "z0": 0.3644},
-        #     {"name": "orange", "R": -math.pi + 0.2,      "P": -4.25,  "z0": 0.3642},
-        #     {"name": "blue",   "R": -math.pi + 0.2,      "P": -3.95,  "z0": 0.3645},
-        #     {"name": "red",    "R": -math.pi,           "P": -4.30,  "z0": 0.3648},
-        # ]
+        # contact height (z0) is no longer hard-coded: it comes from the URDF geometry
+        # and is then refined by touch-off against the real surface
         SPONGES = [
-            {"name": "green", "R": -math.pi, "P": 0.00, "z0": 0.32},
-            {"name": "yellow", "R": -math.pi, "P": 0.00, "z0": 0.3},
-            {"name": "orange", "R": -math.pi, "P": 0.00, "z0": 0.3},
-            {"name": "blue", "R": -math.pi, "P": 0.00, "z0": 0.3},
-            {"name": "red", "R": -math.pi, "P": 0.00, "z0": 0.3},
+            {"name": "green", "R": -math.pi, "P": 0.00},
+            {"name": "yellow", "R": -math.pi, "P": 0.00},
+            {"name": "orange", "R": -math.pi, "P": 0.00},
+            {"name": "blue", "R": -math.pi, "P": 0.00},
+            {"name": "red", "R": -math.pi, "P": 0.00},
         ]
         for s in SPONGES:
             s["P"] *= math.pi / 180.0
@@ -1374,10 +1676,7 @@ def main(args=None):
 
         print("\nAvailable sponges:")
         for i, s in enumerate(SPONGES):
-            print(
-                f"  [{i + 1}] {s['name']}  "
-                f"(z0={s['z0']:.4f} m, P={s['P'] * 180.0 / math.pi:.2f}°)"
-            )
+            print(f"  [{i + 1}] {s['name']}  (P={s['P'] * 180.0 / math.pi:.2f}°)")
         print("  [a] all")
 
         choice = input("Select sponge [Enter = green]: ").strip().lower()
@@ -1400,15 +1699,24 @@ def main(args=None):
         x0 = 0.0
         y0 = 0.543
 
+        def at_z(pose: Pose, z: float) -> Pose:
+            moved = copy.deepcopy(pose)
+            moved.position.x, moved.position.y, moved.position.z = x0, y0, z
+            return moved
+
         for sponge in selected_sponges:
             R = sponge["R"]
             P = sponge["P"]
             Y = sponge["Y"]
-            z0 = sponge["z0"]
+
+            z_geom = control.compute_contact_z0(x0, y0)
+            if z_geom is None:
+                control.get_logger().error(f"Skipping sponge '{sponge['name']}': no z0.")
+                continue
 
             control.get_logger().info(
                 f"Selected sponge: {sponge['name']} "
-                f"(z0={z0:.4f} m, R={R:.4f} rad, P={P * 180.0 / math.pi:.2f}°)"
+                f"(R={R:.4f} rad, P={P * 180.0 / math.pi:.2f}°)"
             )
 
             quat = quaternion_from_euler(R, P, Y)
@@ -1420,27 +1728,44 @@ def main(args=None):
             target.orientation.z = quat[2] / q_norm
             target.orientation.w = quat[3] / q_norm
 
-            # Approach pose con control de velocidad
-            target.position.x = x0
-            target.position.y = y0
-            target.position.z = z0 + offset
-            if not control.go_to_pose_speed(target, move_speed, accel=100.0):
+            # Approach pose, collision checking still active; free space, so passive joint drift is tolerated
+            if not control.go_to_pose_speed(at_z(target, z_geom + offset), move_speed, accel=100.0, rigid_tool=False):
                 control.get_logger().error(
                     f"Could not reach initial approach pose "
                     f"for sponge '{sponge['name']}'. Skipping."
                 )
                 continue
 
-            control.get_clock().sleep_for(rclpy.duration.Duration(seconds=1))
+            if not control.set_contact_allowed(True):
+                control.get_logger().error("Skipping sponge: contact not allowed.")
+                continue
+
+            # Touch-off: tare just above the surface in the press orientation, then probe;
+            # this pre-contact pose is also the start and end of every hysteresis cycle
+            descent, _ = control.plan_pose_speed(at_z(target, z_geom + PRECONTACT_GAP_M), move_speed, accel=100.0)
+            if descent is None or not control._plan_and_execute(descent):
+                control.get_logger().error("Could not reach pre-contact pose. Skipping.")
+                control.set_contact_allowed(False)
+                continue
+            retreat = control.reverse_trajectory(descent)
+            control.tare_force(duration=1.0)
+            z0 = control.detect_contact(at_z(target, z_geom - 0.003), speed=2.0)
+            if z0 is None:
+                control.get_logger().error("Contact not found. Skipping sponge.")
+                control._plan_and_execute(retreat)
+                control.set_contact_allowed(False)
+                continue
+            control.get_logger().info(
+                f"z0 touch-off={z0:.4f} m vs geometric={z_geom:.4f} m "
+                f"(diff {(z0 - z_geom) * 1000:+.2f} mm)"
+            )
 
             penetrations = [0.001, 0.003, 0.005, 0.007]  # m
             hysteresis_speeds = [30.0, 20.0, 10.0, 5.0]  # mm/s
 
             abort_demo = False
-
-            if not control.set_contact_allowed(True):
-                control.get_logger().error("Skipping sponge: contact not allowed.")
-                continue
+            control.start_recording(sponge["name"])
+            control.set_phase("idle", z0=z0)
 
             # Hysteresis test
             for p in penetrations:
@@ -1455,28 +1780,34 @@ def main(args=None):
                     control.get_logger().info(
                         f"Sponge '{sponge['name']}' | Penetration speed (test): {s} mm/s"
                     )
-                    control.reset_force(settle_time=0.5)
+                    control.tare_force(duration=0.5)
 
-                    target.position.x = x0
-                    target.position.y = y0
-                    target.position.z = z0 - p
-                    ok = control.go_to_pose_speed(target, s, accel=200.0)
+                    control.set_phase("load", p, s)
+                    load, _ = control.plan_pose_speed(at_z(target, z0 - p), s, accel=200.0)
+                    ok = load is not None and control._plan_and_execute(load)
                     if not ok:
                         control.get_logger().error(
                             f"Penetration move at {s} mm/s failed "
                             f"(sponge '{sponge['name']}', p={p} m). "
                             "Skipping this combination."
                         )
+                        control.set_phase("idle")
                         continue
 
-                    # Penetration dwell
+                    control.set_phase("dwell", p, s)
                     control.get_clock().sleep_for(rclpy.duration.Duration(seconds=5))
+                    fx, fy, fz = control.get_force()
+                    comp = control.get_sponge_compression()
+                    ee_z = control.get_ee_z()
+                    control.get_logger().info(
+                        f"  end of dwell: penetration={(z0 - ee_z) * 1000 if ee_z else float('nan'):.3f} mm, "
+                        f"compression={'n/a' if comp is None else f'{sum(comp) * 1000:.3f} mm'}, "
+                        f"|F|={math.sqrt(fx**2 + fy**2 + fz**2):.3f} N"
+                    )
 
-                    # Retraction
-                    target.position.x = x0
-                    target.position.y = y0
-                    target.position.z = z0 + offset
-                    ok = control.go_to_pose_speed(target, move_speed, accel=100.0)
+                    # unloading at the same speed as loading, otherwise the loop is not comparable
+                    control.set_phase("unload", p, s)
+                    ok = control._plan_and_execute(control.reverse_trajectory(load))
                     if not ok:
                         control.get_logger().error(
                             "Failed to retract EEF after penetration "
@@ -1486,9 +1817,12 @@ def main(args=None):
                         abort_demo = True
                         break
 
-                    # Rest time
+                    control.set_phase("rest", p, s)
                     control.get_clock().sleep_for(rclpy.duration.Duration(seconds=2))
 
+            control.stop_recording()
+            if not abort_demo:
+                control._plan_and_execute(retreat)
             control.set_contact_allowed(False)
             if abort_demo:
                 break
@@ -1496,6 +1830,9 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        # never leave the arm pushing or the ACM relaxed when the demo stops
+        control.stop_recording()
+        control._moveit2.cancel_execution()
         # the ACM change persists in move_group, so always restore it before exiting
         control.set_contact_allowed(False)
         executor.shutdown()
