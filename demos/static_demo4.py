@@ -279,8 +279,7 @@ class MoveGroupPythonIntefaceControl(Node):
             0.0,
         ]
         self._moveit2.move_to_configuration(joint_goal)
-        self._moveit2.wait_until_executed()
-        return True
+        return self._moveit2.wait_until_executed()
 
     def go_to_pose(self, pose: Pose) -> bool:
         """Plan and execute a cartesian movement without speed control."""
@@ -294,11 +293,11 @@ class MoveGroupPythonIntefaceControl(Node):
                     pose.orientation.w,
                 ],
             )
-            self._moveit2.wait_until_executed()
+            ok = self._moveit2.wait_until_executed()
         except Exception as exc:
             self.get_logger().error(f"go_to_pose failed: {exc!r}")
             return False
-        return True
+        return ok
 
     def _plan_and_execute(self, trajectory, success: bool = True) -> bool:
         """publish the plan to RViz2 and execute it via pymoveit2.execute()."""
@@ -325,8 +324,12 @@ class MoveGroupPythonIntefaceControl(Node):
                 if hasattr(trajectory, "joint_trajectory")
                 else trajectory
             )
-            self._moveit2.execute(jt)
-            self._moveit2.wait_until_executed()
+            # execute()/wait_until_executed() report failure via their return value, not exceptions
+            if not self._moveit2.execute(jt) or not self._moveit2.wait_until_executed():
+                self.get_logger().error(
+                    f"Execution failed: {self._moveit2.last_failure() or 'unknown reason'}"
+                )
+                return False
             self.get_logger().info("Trajectory executed successfully.")
             return True
         except Exception as exc:
@@ -913,14 +916,16 @@ class MoveGroupPythonIntefaceControl(Node):
                         target.orientation.w,
                     ],
                     cartesian=True,
-                    max_step=step,
+                    cartesian_max_step=step,
                 )
             except Exception as exc:
                 self.get_logger().error(f"Cartesian planning failed: {exc!r}")
                 return None, False
 
             if trajectory is None:
-                self.get_logger().error("Cartesian plan returned None.")
+                self.get_logger().error(
+                    f"Cartesian plan returned None: {self._moveit2.last_failure()}"
+                )
                 return None, False
 
             # pymoveit2.plan() returns JointTrajectory; wrap in RobotTrajectory
