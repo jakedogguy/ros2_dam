@@ -14,13 +14,21 @@ import rclpy
 import rclpy.duration
 from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import Pose, PoseStamped, Quaternion, WrenchStamped
-from moveit_msgs.msg import DisplayTrajectory, RobotTrajectory
+from moveit_msgs.msg import (
+    AllowedCollisionEntry,
+    DisplayTrajectory,
+    PlanningScene,
+    PlanningSceneComponents,
+    RobotTrajectory,
+)
+from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
 
 # pymoveit2: stable wrapper around the MoveIt2 API
 from pymoveit2 import MoveIt2
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import JointState
 from tf_transformations import quaternion_from_euler
 from trajectory_msgs.msg import JointTrajectoryPoint
@@ -31,6 +39,11 @@ FT_TOPIC_CANDIDATES = [
 ]
 
 WINDOW_SIZE = 5
+
+# the pressed surface is the cart screen, i.e. lbr_base_link's own collision box,
+# so MoveIt sees the press as self-collision unless these pairs are allowed
+CONTACT_SURFACE_LINK = "lbr_base_link"
+CONTACT_TOOL_LINKS = ["tool_layer1", "tool_layer2", "tool_layer3"]
 
 
 class EEF:
@@ -131,6 +144,13 @@ class MoveGroupPythonIntefaceControl(Node):
             end_effector_name=self.EEF_LINK,
             group_name=self.GROUP_NAME,
             callback_group=self._cb_group,
+        )
+
+        self._get_scene_cli = self.create_client(
+            GetPlanningScene, "get_planning_scene", callback_group=self._cb_group
+        )
+        self._apply_scene_cli = self.create_client(
+            ApplyPlanningScene, "apply_planning_scene", callback_group=self._cb_group
         )
 
         # publisher for RViz2 to visualize planned trajectories
@@ -246,6 +266,58 @@ class MoveGroupPythonIntefaceControl(Node):
                 f"reset_force: window not filled after {settle_time:.2f}s"
             )
         return filled
+
+    def _call_service(self, client, request, timeout_sec: float = 3.0):
+        if not client.wait_for_service(timeout_sec=timeout_sec):
+            self.get_logger().error(f"Service '{client.srv_name}' not available.")
+            return None
+        future = client.call_async(request)
+        done = threading.Event()
+        future.add_done_callback(lambda _f: done.set())
+        if not done.wait(timeout=timeout_sec):
+            self.get_logger().error(f"Service '{client.srv_name}' timed out.")
+            return None
+        return future.result()
+
+    def set_contact_allowed(self, allow: bool) -> bool:
+        """Allow/forbid collisions between the sponge layers and the pressed surface."""
+        req = GetPlanningScene.Request()
+        req.components.components = PlanningSceneComponents.ALLOWED_COLLISION_MATRIX
+        res = self._call_service(self._get_scene_cli, req)
+        if res is None:
+            return False
+        acm = res.scene.allowed_collision_matrix
+
+        def _index(name: str) -> int:
+            if name not in acm.entry_names:
+                acm.entry_names.append(name)
+                for entry in acm.entry_values:
+                    entry.enabled.append(False)
+                acm.entry_values.append(
+                    AllowedCollisionEntry(enabled=[False] * len(acm.entry_names))
+                )
+            return acm.entry_names.index(name)
+
+        i = _index(CONTACT_SURFACE_LINK)
+        for link in CONTACT_TOOL_LINKS:
+            j = _index(link)
+            acm.entry_values[i].enabled[j] = allow
+            acm.entry_values[j].enabled[i] = allow
+
+        scene = PlanningScene()
+        scene.is_diff = True
+        scene.robot_state.is_diff = True
+        scene.allowed_collision_matrix = acm
+        apply_res = self._call_service(
+            self._apply_scene_cli, ApplyPlanningScene.Request(scene=scene)
+        )
+        ok = apply_res is not None and apply_res.success
+        state = "allowed" if allow else "forbidden"
+        if ok:
+            self.get_logger().info(f"Sponge-surface contact {state} in MoveIt.")
+        else:
+            self.get_logger().error(f"Could not set sponge-surface contact {state}.")
+        return ok
 
     def wait_for_joint_state(self, timeout_sec: float = 10.0) -> bool:
         """Wait for a joint state message on /joint_states."""
@@ -844,6 +916,7 @@ class MoveGroupPythonIntefaceControl(Node):
         max_ang_accel: float = 140.0,
         extra_info: bool = False,
         step: float = 0.002,
+        min_fraction: float = 0.999,
     ):
         """
         Planifies a multi-segment cartesian path with EEF speed control.
@@ -917,6 +990,8 @@ class MoveGroupPythonIntefaceControl(Node):
                     ],
                     cartesian=True,
                     cartesian_max_step=step,
+                    # reject truncated paths instead of silently stopping short of the target
+                    cartesian_fraction_threshold=min_fraction,
                 )
             except Exception as exc:
                 self.get_logger().error(f"Cartesian planning failed: {exc!r}")
@@ -1250,7 +1325,8 @@ def main(args=None):
     move_speed = ask_speed(default=50.0)
     print(f"-> Approach and retraction at {move_speed:.1f} Cartesian mm/s.\n")
 
-    rclpy.init(args=args)
+    # keep the context alive on Ctrl+C so the finally block can still talk to move_group
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     control = MoveGroupPythonIntefaceControl()
 
     # pymoveit2 blocking calls wait on futures that only complete while an executor spins,
@@ -1362,6 +1438,10 @@ def main(args=None):
 
             abort_demo = False
 
+            if not control.set_contact_allowed(True):
+                control.get_logger().error("Skipping sponge: contact not allowed.")
+                continue
+
             # Hysteresis test
             for p in penetrations:
                 if abort_demo:
@@ -1409,12 +1489,15 @@ def main(args=None):
                     # Rest time
                     control.get_clock().sleep_for(rclpy.duration.Duration(seconds=2))
 
+            control.set_contact_allowed(False)
             if abort_demo:
                 break
 
     except KeyboardInterrupt:
         pass
     finally:
+        # the ACM change persists in move_group, so always restore it before exiting
+        control.set_contact_allowed(False)
         executor.shutdown()
         control.destroy_node()
         rclpy.shutdown()
